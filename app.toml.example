@@ -1,0 +1,14 @@
+# Copy to <your-instance>/apps/print-projects/app.toml — the directory name must be
+# `print-projects`, which is also this app's database, process, and subdomain name.
+# `port` is yours to choose: any free port in 4101-4999.
+port        = 4104
+name        = "Print Projects"
+slug        = "print-projects"
+icon        = "printer"
+description = "Track 3D print ideas, source files, notes, and print history"
+package     = "github.com/bketelsen/bespoke-app-print-projects"
+
+[[intents]]
+name    = "create-project"
+title   = "Create Print Project"
+accepts = "text"
