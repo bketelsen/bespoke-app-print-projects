@@ -8,7 +8,7 @@ before installing it, the same as any code you run as yourself.
 
 ## Install
 
-From your Bespoke instance directory, with the platform at v0.10.0 or newer:
+From your Bespoke instance directory, with the platform at v0.13.0 or newer:
 
 ```sh
 go tool bespoke add print-projects
@@ -25,7 +25,11 @@ process, and subdomain, and the source picks it.
 
 - **Stores** in its own SQLite database: your projects, their print history,
   and any photos you attach (up to 8 MiB each, stored as blobs).
-- **Talks to** nothing. No outbound network connections at all.
+- **Talks to** only your instance's local platformd: it publishes
+  `print_projects.project_created` and `print_projects.print_logged` events
+  when you create a project or log a print, and a `print_projects.print_milestone`
+  event with an in-app notification when a project reaches 1, 5, or 10 prints.
+  No outbound network connections at all.
 - **Never** leaves your host.
 
 Like every Bespoke app it runs as your user, so nothing above is *enforced* by

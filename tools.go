@@ -22,7 +22,7 @@ func schema(props map[string]any, required ...string) map[string]any {
 }
 
 func registerTools(mux *http.ServeMux, db *sql.DB) {
-	web.Tool(mux, web.ToolDef{Name: "list_projects", Description: "List the user's 3D print projects and print history.", Schema: schema(map[string]any{}), Handler: func(ctx context.Context, user auth.User, args json.RawMessage) (string, error) {
+	web.Tool(mux, web.ToolDef{Name: "list_projects", Description: "List the user's 3D print projects and print history.", Schema: schema(map[string]any{}), Automation: web.AutomationPolicy{Mode: web.AutomationReadOnly}, Handler: func(ctx context.Context, user auth.User, args json.RawMessage) (string, error) {
 		return chatContext(ctx, db, user.Login)
 	}})
 	web.Tool(mux, web.ToolDef{Name: "create_project", Description: "Create a 3D print project. A project without history means the user wants to print it.", Schema: schema(map[string]any{
@@ -45,6 +45,7 @@ func registerTools(mux *http.ServeMux, db *sql.DB) {
 		}
 		id, _ := res.LastInsertId()
 		web.Changed(user.Login)
+		publishProjectCreated(ctx, user, id, strings.TrimSpace(a.Name), strings.TrimSpace(a.SourceURL), "tool")
 		return fmt.Sprintf("Created print project #%d: %s", id, a.Name), nil
 	}})
 	web.Tool(mux, web.ToolDef{Name: "update_project", Description: "Update a print project's name, source URL, or notes.", Schema: schema(map[string]any{
@@ -119,6 +120,8 @@ func registerTools(mux *http.ServeMux, db *sql.DB) {
 			return "", fmt.Errorf("no project #%d", a.ProjectID)
 		}
 		web.Changed(user.Login)
+		printID, _ := res.LastInsertId()
+		publishPrintLogged(ctx, db, user, a.ProjectID, printID, a.PrintedOn, false)
 		return fmt.Sprintf("Added a %s print to project #%d.", a.PrintedOn, a.ProjectID), nil
 	}})
 	web.Tool(mux, web.ToolDef{Name: "delete_project", Description: "Delete a project and all its print history. Destructive — only on an explicit user request.", Schema: schema(map[string]any{"id": map[string]any{"type": "integer"}}, "id"), Handler: func(ctx context.Context, user auth.User, args json.RawMessage) (string, error) {

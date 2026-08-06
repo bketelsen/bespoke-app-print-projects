@@ -4,20 +4,25 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"embed"
 	"fmt"
 	"io"
 	"io/fs"
 	"log"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/a-h/templ"
 	"github.com/bketelsen/bespoke-app-print-projects/views"
 	"github.com/bketelsen/bespoke/pkg/auth"
 	"github.com/bketelsen/bespoke/pkg/db"
+	"github.com/bketelsen/bespoke/pkg/events"
 	"github.com/bketelsen/bespoke/pkg/web"
+	"github.com/google/uuid"
 )
 
 //go:embed migrations/*.sql
@@ -65,9 +70,11 @@ func main() {
 				if name == "" {
 					return "", fmt.Errorf("project name required")
 				}
-				_, err := sqldb.ExecContext(ctx, "INSERT INTO projects (login, name) VALUES (?, ?)", user.Login, name)
+				res, err := sqldb.ExecContext(ctx, "INSERT INTO projects (login, name) VALUES (?, ?)", user.Login, name)
 				if err == nil {
 					web.Changed(user.Login)
+					id, _ := res.LastInsertId()
+					publishProjectCreated(ctx, user, id, name, "", "intent")
 				}
 				return "/", err
 			},
@@ -94,12 +101,14 @@ func main() {
 				http.Error(w, "URL must start with http:// or https://", http.StatusBadRequest)
 				return
 			}
-			_, err := sqldb.ExecContext(r.Context(), "INSERT INTO projects (login,name,source_url,notes) VALUES (?,?,?,?)", user.Login, name, url, strings.TrimSpace(r.FormValue("notes")))
+			res, err := sqldb.ExecContext(r.Context(), "INSERT INTO projects (login,name,source_url,notes) VALUES (?,?,?,?)", user.Login, name, url, strings.TrimSpace(r.FormValue("notes")))
 			if err != nil {
 				http.Error(w, err.Error(), http.StatusInternalServerError)
 				return
 			}
 			web.Changed(user.Login)
+			id, _ := res.LastInsertId()
+			publishProjectCreated(r.Context(), user, id, name, url, "ui")
 			http.Redirect(w, r, "/", http.StatusSeeOther)
 		})
 		mux.HandleFunc("POST /projects/{id}/prints", func(w http.ResponseWriter, r *http.Request) {
@@ -144,6 +153,9 @@ func main() {
 				return
 			}
 			web.Changed(user.Login)
+			printID, _ := res.LastInsertId()
+			projectID, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+			publishPrintLogged(r.Context(), sqldb, user, projectID, printID, date, len(image) > 0)
 			http.Redirect(w, r, "/", http.StatusSeeOther)
 		})
 		mux.HandleFunc("POST /projects/{id}/edit", func(w http.ResponseWriter, r *http.Request) {
@@ -207,4 +219,74 @@ func nullableBytes(b []byte) any {
 		return nil
 	}
 	return b
+}
+
+// clipBytes caps s at n UTF-8 bytes on a rune boundary; notification titles
+// are limited to 120 bytes.
+func clipBytes(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n] + "…"
+}
+
+// publishProjectCreated emits the silent print_projects.project_created event
+// after a project insert commits. Publish failures are logged, never surfaced:
+// the mutation already succeeded.
+func publishProjectCreated(ctx context.Context, user auth.User, id int64, name, sourceURL, source string) {
+	err := events.New("print-projects").Publish(ctx, user, events.Event{
+		ID: uuid.NewString(), Type: "print_projects.project_created", SubjectID: fmt.Sprint(id),
+		OccurredAt: time.Now().UTC(),
+		Data:       map[string]any{"id": id, "name": name, "source_url": sourceURL, "source": source},
+	})
+	if err != nil {
+		log.Printf("print-projects event publish: %v", err)
+	}
+}
+
+// publishPrintLogged emits print_projects.print_logged after a history insert
+// commits, plus a notifying print_projects.print_milestone when that insert
+// made the project's count exactly 1, 5, or 10. The milestone event ID is
+// derived from (login, project, count), so a replayed request cannot create a
+// duplicate — platformd dedupes on (source, id).
+func publishPrintLogged(ctx context.Context, sqldb *sql.DB, user auth.User, projectID, printID int64, printedOn string, hasImage bool) {
+	var name string
+	var count int64
+	err := sqldb.QueryRowContext(ctx, `SELECT p.name,
+		(SELECT count(*) FROM print_history h WHERE h.project_id=p.id AND h.login=p.login)
+		FROM projects p WHERE p.id=? AND p.login=?`, projectID, user.Login).Scan(&name, &count)
+	if err != nil {
+		log.Printf("print-projects event publish: %v", err)
+		return
+	}
+	client := events.New("print-projects")
+	if err := client.Publish(ctx, user, events.Event{
+		ID: uuid.NewString(), Type: "print_projects.print_logged", SubjectID: fmt.Sprint(printID),
+		OccurredAt: time.Now().UTC(),
+		Data:       map[string]any{"project_id": projectID, "print_id": printID, "printed_on": printedOn, "has_image": hasImage, "print_count": count},
+	}); err != nil {
+		log.Printf("print-projects event publish: %v", err)
+	}
+	if count != 1 && count != 5 && count != 10 {
+		return
+	}
+	title := fmt.Sprintf("%s: %d prints!", clipBytes(name, 96), count)
+	if count == 1 {
+		title = fmt.Sprintf("First print logged for %s!", clipBytes(name, 90))
+	}
+	milestoneID := uuid.NewSHA1(uuid.NameSpaceURL, fmt.Appendf(nil, "bespoke/print-projects/%s/%d/milestone/%d", user.Login, projectID, count))
+	if err := client.Publish(ctx, user, events.Event{
+		ID: milestoneID.String(), Type: "print_projects.print_milestone", SubjectID: fmt.Sprint(projectID),
+		OccurredAt: time.Now().UTC(),
+		Data:       map[string]any{"project_id": projectID, "name": name, "print_count": count},
+		Notification: &events.Notification{
+			Title: title, AppSlug: "print-projects",
+			Path: fmt.Sprintf("/#project-%d", projectID), GroupKey: "print-projects:milestones",
+		},
+	}); err != nil {
+		log.Printf("print-projects event publish: %v", err)
+	}
 }
